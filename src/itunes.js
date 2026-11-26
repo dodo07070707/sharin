@@ -237,11 +237,41 @@ async function searchByArtistFallback(q, type, entity) {
       })
     );
 
+    if (type === 'album') {
+      const known = new Set(lookups.flat().map((r) => r.collectionId));
+      const extra = await Promise.all(artists.map((artist) => compilationsOf(artist, known)));
+      lookups.push(...extra);
+    }
+
     const tokens = queryTokens(q);
     return lookups
       .flat()
       .filter((r) => (type === 'song' ? r.kind === 'song' : r.collectionType === 'Album'))
       .filter((r) => matchesTokens(tokens, ...artistFieldsOf(r), titleOf(r, type)));
+  } catch {
+    return [];
+  }
+}
+
+// A compilation is credited to its own collection artist ("Various Artists"), so it never
+// shows up in a featured artist's album lookup, and Apple's album term search doesn't
+// surface it either — hyeminsong's "The Ship Of Theseus" is reachable only through the
+// tracks on it. Those albums are read back from the artist's song catalog instead.
+async function compilationsOf(artist, known) {
+  try {
+    const songParams = new URLSearchParams({ id: String(artist.id), entity: 'song', limit: '200', country: 'KR' });
+    const songs = await fetch(`${ITUNES_LOOKUP_URL}?${songParams.toString()}`).then((r) => (r.ok ? r.json() : {}));
+    const ids = [
+      ...new Set(
+        (songs.results || [])
+          .filter((r) => r.kind === 'song' && r.collectionArtistName && !known.has(r.collectionId))
+          .map((r) => r.collectionId)
+      ),
+    ];
+    if (!ids.length) return [];
+    const params = new URLSearchParams({ id: ids.join(','), country: 'KR' });
+    const data = await fetch(`${ITUNES_LOOKUP_URL}?${params.toString()}`).then((r) => (r.ok ? r.json() : {}));
+    return (data.results || []).map((r) => ({ ...r, resolvedArtistName: artist.name }));
   } catch {
     return [];
   }

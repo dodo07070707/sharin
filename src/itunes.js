@@ -349,26 +349,57 @@ function popularityBonus(rank) {
 // "I•SEOUL•U 2" turns up on Deezer by its title alone, and not at all on Apple. The first
 // such hit among Deezer's top few that matches every query word is looked up in that
 // artist's KR catalog, so it still arrives as an ordinary iTunes result.
+//
+// When none of those top hits matches the query at all, Deezer understood it in a way the
+// word match can't see — "연애혁명2016" finds MODI's album, which both Deezer and Apple
+// title "love revolution2016". Deezer's own top hit is taken then; it scores 0 against the
+// query, so it only ever fills space below the results that do match.
 const DISCOVERY_DEPTH = 3;
 async function discoverFromDeezer(hits, candidates, tokens, type, entity) {
-  const missing = hits
-    .slice(0, DISCOVERY_DEPTH)
-    .find((h) => matchesTokens(tokens, h.artist, h.title) && !candidates.some((r) => isSameRelease(h, r, type)));
+  const top = hits.slice(0, DISCOVERY_DEPTH);
+  const matching = top.filter((h) => matchesTokens(tokens, h.artist, h.title));
+  const missing = (matching.length ? matching : top.slice(0, 1)).find(
+    (h) => !candidates.some((r) => isSameRelease(h, r, type))
+  );
   if (!missing) return [];
   try {
-    const artist = (await findArtists(missing.artist)).find((a) => sameArtist(a.name, missing.artist));
-    if (!artist) return [];
-    const params = new URLSearchParams({ id: String(artist.id), entity, limit: '200', country: 'KR' });
-    const res = await fetch(`${ITUNES_LOOKUP_URL}?${params.toString()}`);
-    if (!res.ok) return [];
-    const data = await res.json();
-    return (data.results || [])
-      .filter((r) => (type === 'song' ? r.kind === 'song' : r.collectionType === 'Album'))
-      .map((r) => ({ ...r, resolvedArtistName: artist.name }))
-      .filter((r) => isSameRelease(missing, r, type));
+    const fromCatalog = await fromArtistCatalog(missing, type, entity);
+    return fromCatalog.length ? fromCatalog : await fromSongSearch(missing, type);
   } catch {
     return [];
   }
+}
+
+async function fromArtistCatalog(hit, type, entity) {
+  const artist = (await findArtists(hit.artist)).find((a) => sameArtist(a.name, hit.artist));
+  if (!artist) return [];
+  const params = new URLSearchParams({ id: String(artist.id), entity, limit: '200', country: 'KR' });
+  const res = await fetch(`${ITUNES_LOOKUP_URL}?${params.toString()}`);
+  if (!res.ok) return [];
+  const data = await res.json();
+  return (data.results || [])
+    .filter((r) => (type === 'song' ? r.kind === 'song' : r.collectionType === 'Album'))
+    .map((r) => ({ ...r, resolvedArtistName: artist.name }))
+    .filter((r) => isSameRelease(hit, r, type));
+}
+
+// The artist lookup above can miss twice over: Apple's artist search ranks the real MODI
+// 7th among a dozen same-named "Modi"s, past what findArtists keeps, and its album search
+// hadn't indexed "love revolution2016" days after release. Its tracks were searchable
+// though, so the release is found through them and re-read from the KR storefront.
+async function fromSongSearch(hit, type) {
+  const params = new URLSearchParams({ term: `${hit.artist} ${hit.title}`, media: 'music', entity: 'song', limit: '25' });
+  const res = await fetch(`${ITUNES_SEARCH_URL}?${params.toString()}`);
+  if (!res.ok) return [];
+  const data = await res.json();
+  const idOf = (r) => (type === 'song' ? r.trackId : r.collectionId);
+  const ids = [
+    ...new Set((data.results || []).filter((r) => r.kind === 'song' && isSameRelease(hit, r, type)).map(idOf)),
+  ];
+  if (!ids.length) return [];
+  const lookup = new URLSearchParams({ id: ids.join(','), country: 'KR' });
+  const kr = await fetch(`${ITUNES_LOOKUP_URL}?${lookup.toString()}`).then((r) => (r.ok ? r.json() : {}));
+  return (kr.results || []).filter((r) => (type === 'song' ? r.kind === 'song' : r.collectionType === 'Album'));
 }
 
 export async function searchItunes(term, type = 'song', limit = 12) {
